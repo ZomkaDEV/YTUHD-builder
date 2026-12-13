@@ -1,0 +1,107 @@
+name: Nightly
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM: PoomSmart/YTUHD
+    defaults:
+      run:
+        working-directory: src
+
+    steps:
+      - name: Checkout upstream YTUHD
+        uses: actions/checkout@v5
+        with:
+          repository: PoomSmart/YTUHD
+          submodules: recursive
+          path: src
+
+      - name: Skip unchanged
+        if: ${{ github.event_name == 'schedule' }}
+        run: |
+          gh release view nightly --json body -q .body 2>/dev/null | grep -q "$(git rev-parse HEAD)" && echo "SKIP=1" >> $GITHUB_ENV || true
+
+      - name: Install dependencies
+        if: ${{ env.SKIP != '1' }}
+        run: brew install ldid meson ninja nasm dpkg
+
+      - name: Setup Theos
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          git clone --quiet --recursive --depth=1 https://github.com/theos/theos "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+
+      - name: Clone headers
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
+          git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git "$THEOS/include/PSHeader"
+          git clone --quiet --depth=1 https://github.com/opa334/libundirect.git
+          mkdir -p "$THEOS/include/libundirect"
+          cp libundirect/*.h "$THEOS/include/libundirect/"
+          rm -rf libundirect
+
+      - name: Read version
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          echo "VERSION=$(sed -n 's/^Version: //p' control)" >> $GITHUB_ENV
+
+      - name: Library cache key
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          echo "LIBS_KEY=$(git submodule status | awk '{print $1}' | tr -d '+-' | tr -d '\n')" >> $GITHUB_ENV
+
+      - name: Cache libvpx and dav1d
+        if: ${{ env.SKIP != '1' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/vendor/libvpx_ios
+            src/vendor/dav1d_ios
+          key: libs-${{ hashFiles('src/vendor/*.sh') }}-${{ env.LIBS_KEY }}
+
+      - name: Build libvpx and dav1d
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          [ -f vendor/libvpx_ios/libvpx.a ] || vendor/build_libvpx.sh
+          [ -f vendor/dav1d_ios/libdav1d.a ] || vendor/build_dav1d.sh
+          ls -l vendor/libvpx_ios/libvpx.a vendor/dav1d_ios/libdav1d.a
+
+      - name: Build
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          mkdir out
+          # Sideload: libundirect is compiled in, so the package must not depend on it.
+          sed -i '' 's/, com.opa334.libundirect[^,]*//' control
+          make clean package DEBUG=0 FINALPACKAGE=1 SIDELOAD=1 THEOS_PACKAGE_SCHEME=rootless
+          deb=$(ls packages/*.deb)
+          dpkg-deb -x "$deb" sideload
+          cp "$(find sideload -name YTUHD.dylib)" out/YTUHD.dylib
+          mv "$deb" out/com.ps.ytuhd_${VERSION}_sideload.deb
+          ls -l out
+
+      - name: Update nightly release
+        if: ${{ env.SKIP != '1' }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          if gh release view nightly >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="${{ github.sha }}" -F force=true
+            for a in $(gh release view nightly --json assets -q '.assets[].name'); do gh release delete-asset nightly "$a" -y; done
+          else
+            gh release create nightly --target "${{ github.sha }}" --title "Nightly" --notes "-"
+          fi
+          gh release upload nightly out/*
+          gh release edit nightly --notes "Version $VERSION - $UPSTREAM@$SHA - $(git log -1 --pretty=%s)"
